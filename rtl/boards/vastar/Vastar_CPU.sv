@@ -9,15 +9,13 @@ module Vastar_CPU
 	output        video_hsync, video_vsync, video_csync,
 	output        video_hblank, video_vblank,
 	output        ce_pix,
-	input   [7:0] p1_controls,
-	input   [7:0] p2_controls,
-	input   [7:0] sys_controls,
-	input  [15:0] dip_sw,
+	input  [39:0] in_ports,         // port slots: 0 P1 / IN0, 1 P2 / IN1, 2 SYSTEM / DSW0, 3 DSW1, 4 DSW2
     input         rot_flip,
 	input         ovg,
 	input         zod,
-	input   [7:0] zin0, zin1,
-	input   [7:0] zin2,
+	input         esp,              // Espial video board on the Zodiack CPU board (rtl/boards/espial/espial_video.sv)
+	input         esp_nw,           // Espial board: Net Wars map / tile count
+	output  [7:0] rgb8_r, rgb8_g, rgb8_b,   // Espial board RGB (8 bit)
 	input         percuss,
 	input         horz,
 	input         crt_flip,
@@ -28,11 +26,12 @@ module Vastar_CPU
 	input   [7:0] hs_data_in,
 	output  [7:0] hs_data_out,
 	input         hs_write,
+	input         hs_access,        // hiscore read / write in progress (takes renderer RAM ports for video RAM entries)
 
 	output chip_pool_pkg::z80r_i_t [1:0] z80_i,
 	input  chip_pool_pkg::z80r_o_t [1:0] z80_o,
-	output chip_pool_pkg::ayr_i_t        ay_0_i,
-	input  chip_pool_pkg::ayio_o_t       ay_0_o,
+	output chip_pool_pkg::ay8910_i_t     ay_0_i,
+	input  chip_pool_pkg::ay8910_o_t     ay_0_o,
 
 	output [14:0] main_rom_a,
 	input   [7:0] main_rom_d,
@@ -58,8 +57,8 @@ module Vastar_CPU
 	output  [5:0] ovg_prom_a,
 	input   [7:0] ovg_prom_d,
 
-	output ram_pool_pkg::pram_i_t [6:0] pr_i,
-	input  ram_pool_pkg::pram_o_t [6:0] pr_o
+	output ram_pool_pkg::pram_i_t [9:0] pr_i,
+	input  ram_pool_pkg::pram_o_t [9:0] pr_o
 );
 
 // dot clock, htotal wrap, hsync window and page flip are coupled: change them together
@@ -70,7 +69,11 @@ assign ce_pix = cen_pix;
 
 reg [3:0] cpu_div = 4'd0;
 always_ff @(posedge clk_49m) cpu_div <= cpu_div + 4'd1;
-wire cen_cpu = (cpu_div == 4'd0);
+// Espial: both Z80s at 12 MHz / 4 = 3.0 MHz (clk x 125 / 2048), AY 1.5 MHz; other boards 18.432 MHz / 6 = clk / 16
+reg  [10:0] e_acc = 11'd0;
+wire [11:0] e_acc_n = {1'b0, e_acc} + 12'd125;
+always_ff @(posedge clk_49m) e_acc <= e_acc_n[10:0];
+wire cen_cpu = esp ? e_acc_n[11] : (cpu_div == 4'd0);
 
 reg ay_toggle = 1'b0;
 always_ff @(posedge clk_49m) if (cen_cpu) ay_toggle <= ~ay_toggle;
@@ -128,10 +131,10 @@ end
 
 wire cpu1_mem_valid = ~cpu1_MREQ_n & cpu1_RFSH_n;
 wire cs_rom      = cpu1_mem_valid & ~zod & ~cpu1_A[15];
-wire cs_bg1      = cpu1_mem_valid & ~ovg & ((cpu1_A[15:12] == 4'h8) | (cpu1_A[15:12] == 4'hA));
-wire cs_bg0      = cpu1_mem_valid & ~ovg & ((cpu1_A[15:12] == 4'h9) | (cpu1_A[15:12] == 4'hB));
-wire cs_priority = cpu1_mem_valid & ~ovg & (cpu1_A[15:0] == 16'hC000);
-wire cs_fgvram   = cpu1_mem_valid & ~ovg & (cpu1_A[15:12] == 4'hC) & (cpu1_A[11:10] != 2'b00);
+wire cs_bg1      = cpu1_mem_valid & ~ovg & ~esp & ((cpu1_A[15:12] == 4'h8) | (cpu1_A[15:12] == 4'hA));
+wire cs_bg0      = cpu1_mem_valid & ~ovg & ~esp & ((cpu1_A[15:12] == 4'h9) | (cpu1_A[15:12] == 4'hB));
+wire cs_priority = cpu1_mem_valid & ~ovg & ~esp & (cpu1_A[15:0] == 16'hC000);
+wire cs_fgvram   = cpu1_mem_valid & ~ovg & ~esp & (cpu1_A[15:12] == 4'hC) & (cpu1_A[11:10] != 2'b00);
 wire cs_watchdog = cpu1_mem_valid & (cpu1_A[15:12] == 4'hE);
 wire cs_shared   = cpu1_mem_valid & ~zod & (cpu1_A[15:11] == 5'b11110);
 wire cs_zrom     = cpu1_mem_valid & zod & (cpu1_A < 16'h5000 || cpu1_A[15:12] == 4'hC);
@@ -193,9 +196,19 @@ assign sub_rom_D = sub_rom_d;
 ram_pool_pkg::pram_i_t [3:0] vs_pr_i;
 ram_pool_pkg::pram_i_t [2:0] ovg_pr_i;
 ram_pool_pkg::pram_i_t       z_pr_i;
-assign pr_i[0] = ovg ? ovg_pr_i[0] : vs_pr_i[0];
-assign pr_i[1] = ovg ? ovg_pr_i[1] : vs_pr_i[1];
-assign pr_i[2] = ovg ? ovg_pr_i[2] : vs_pr_i[2];
+ram_pool_pkg::pram_i_t       ovg_lb_i, vs_spr_i;
+ram_pool_pkg::pram_i_t [2:0] esp_pr_i;
+ram_pool_pkg::pram_i_t       esp_lb_i;
+assign pr_i[0] = ovg ? ovg_pr_i[0] : esp ? esp_pr_i[0] : vs_pr_i[0];
+assign pr_i[1] = ovg ? ovg_pr_i[1] : esp ? esp_pr_i[1] : vs_pr_i[1];
+// OVG-40c bg video RAM B000-B3FF (pool pr 2, OVG renderer port B): Zodiack board sets and the Dog Fight prototype
+wire hs_ov = ovg & (hs_address[15:10] == 6'b101100);
+ram_pool_pkg::pram_i_t ovg_bg_i;          // OVG bg RAM: hiscore entries take its renderer port B during an access
+wire hs_ov_take = hs_access & hs_ov;
+assign ovg_bg_i.a_addr = ovg_pr_i[2].a_addr; assign ovg_bg_i.a_d = ovg_pr_i[2].a_d; assign ovg_bg_i.a_we = ovg_pr_i[2].a_we;
+assign ovg_bg_i.b_addr = hs_ov_take ? {6'd0, hs_address[9:0]} : ovg_pr_i[2].b_addr;
+assign ovg_bg_i.b_d = hs_data_in; assign ovg_bg_i.b_we = hs_ov_take & hs_write;
+assign pr_i[2] = ovg ? ovg_bg_i : esp ? esp_pr_i[2] : vs_pr_i[2];
 assign pr_i[3] = zod ? z_pr_i : vs_pr_i[3];
 
 wire [10:0] shared_addr_a = pause ? hs_address[10:0] : cpu1_A[10:0];
@@ -220,60 +233,72 @@ assign bg0_vram_rD = pr_o[1].b_q;
 wire [7:0] fg_vram_D, fg_vram_rD;
 reg [11:0] fg_raddr;
 assign vs_pr_i[2].a_addr = {4'd0, cpu1_A[11:0]}; assign vs_pr_i[2].a_d = cpu1_Dout; assign vs_pr_i[2].a_we = cs_fgvram & ~cpu1_WR_n;
-assign vs_pr_i[2].b_addr = {4'd0, fg_raddr}; assign vs_pr_i[2].b_d = 8'd0; assign vs_pr_i[2].b_we = 1'b0;
+wire hs_fg_take = hs_access & hs_fg;
+assign vs_pr_i[2].b_addr = {4'd0, hs_fg_take ? hs_address[11:0] : fg_raddr}; assign vs_pr_i[2].b_d = hs_data_in; assign vs_pr_i[2].b_we = hs_fg_take & hs_write;
 assign fg_vram_D = pr_o[2].a_q;
 assign fg_vram_rD = pr_o[2].b_q;
 
 wire [7:0] shared_ram_D_cpu1, shared_ram_D_cpu2;
-assign vs_pr_i[3].a_addr = {5'd0, hs_write ? {hs_bank, hs_address[7:0]} : cpu1_A[10:0]}; assign vs_pr_i[3].a_d = hs_write ? hs_data_in : cpu1_Dout; assign vs_pr_i[3].a_we = (cs_shared & ~cpu1_WR_n) | hs_write;
+wire hs_wr_bank = hs_write & ~hs_fg & ~hs_ov;
+assign vs_pr_i[3].a_addr = {5'd0, hs_wr_bank ? {hs_bank, hs_address[7:0]} : cpu1_A[10:0]}; assign vs_pr_i[3].a_d = hs_wr_bank ? hs_data_in : cpu1_Dout; assign vs_pr_i[3].a_we = (cs_shared & ~cpu1_WR_n) | hs_wr_bank;
 assign vs_pr_i[3].b_addr = {5'd0, cpu2_A[10:0]}; assign vs_pr_i[3].b_d = cpu2_Dout; assign vs_pr_i[3].b_we = cs2_shared & ~cpu2_WR_n;
 assign shared_ram_D_cpu1 = pr_o[3].a_q;
 assign shared_ram_D_cpu2 = pr_o[3].b_q;
 
 wire [7:0] hs_ram_q;
+// hiscore entries in video RAM: Vastar board fg RAM C400-CFFF (pool pr 2, renderer port B); the score-bank path below
+// takes only the other entries
+wire hs_fg = ~zod & (hs_address[15:12] == 4'hC);
 assign pr_i[4].a_addr = {8'd0, cpu1_A[7:0]}; assign pr_i[4].a_d = cpu1_Dout; assign pr_i[4].a_we = cs_shared & ~cpu1_WR_n & (cpu1_A[10:8] == hs_bank);
-assign pr_i[4].b_addr = {8'd0, hs_address[7:0]}; assign pr_i[4].b_d = hs_data_in; assign pr_i[4].b_we = hs_write;
+assign pr_i[4].b_addr = {8'd0, hs_address[7:0]}; assign pr_i[4].b_d = hs_data_in; assign pr_i[4].b_we = hs_wr_bank;
 assign hs_ram_q = pr_o[4].b_q;
 
-wire       ovg_cs;
-wire [7:0] ovg_D;
+wire       ovg_cs, esp_cs;
+wire [7:0] ovg_D, esp_D;
 wire [4:0] ovg_r, ovg_g, ovg_b;
 
 wire [7:0] cpu1_Din = cs_rom ? main_rom_D : cs_bg1 ? bg1_vram_D : cs_bg0 ? bg0_vram_D :
-                      cs_fgvram ? fg_vram_D : cs_shared ? shared_ram_D_cpu1 : ovg_cs ? ovg_D :
+                      cs_fgvram ? fg_vram_D : cs_shared ? shared_ram_D_cpu1 : ovg_cs ? ovg_D : esp_cs ? esp_D :
                       cs_zrom ? main_rom_D : cs_zram ? zram_D : cs_zio ? zio_D : 8'hFF;
 
-wire [7:0] p1_inputs     = p1_controls;
-wire [7:0] p2_inputs     = p2_controls;
-wire [7:0] system_inputs = sys_controls;
+wire [7:0] p1_inputs     = in_ports[7:0];
+wire [7:0] p2_inputs     = in_ports[15:8];
+wire [7:0] system_inputs = in_ports[23:16];
 
-assign hs_data_out = hs_ram_q;
+// Espial board: main RAM 5800-5FFF (pool pr 3 port B, free) and Net Wars V RAM 8000-87FF (pr 0, renderer port B)
+wire hs_ev = hs_address[15:11] == 5'b10000;
+reg  hs_fg_r = 1'b0, hs_ev_r = 1'b0, hs_ov_r = 1'b0;
+always_ff @(posedge clk_49m) begin hs_fg_r <= hs_fg; hs_ev_r <= hs_ev; hs_ov_r <= hs_ov; end
+assign hs_data_out = esp ? (hs_ev_r ? pr_o[0].b_q : pr_o[3].b_q) : (hs_ov_r | hs_fg_r) ? pr_o[2].b_q :
+                     zod ? pr_o[3].b_q : hs_ram_q;
 
 wire [7:0] ay_ioa;
 wire [7:0] zram_D;
 assign z_pr_i.a_addr = {5'd0, cpu1_A[10:0]}; assign z_pr_i.a_d = cpu1_Dout; assign z_pr_i.a_we = cs_zram & ~cpu1_WR_n;
-assign z_pr_i.b_addr = {5'd0, 11'd0}; assign z_pr_i.b_d = 8'd0; assign z_pr_i.b_we = 1'b0;
+// Zodiack board main RAM 5800-5FFF on port B for the hiscore block (Zodiack / Espial board sets)
+assign z_pr_i.b_addr = {5'd0, hs_address[10:0]}; assign z_pr_i.b_d = hs_data_in; assign z_pr_i.b_we = hs_write & ~(esp & hs_ev) & ~hs_ov;
 assign zram_D = pr_o[3].a_q;
 
 reg  [7:0] z_lat0 = 8'd0, z_lat1 = 8'd0;
-reg        z_irq_en = 1'b0, z_flip_d = 1'b1, z_snmi_en = 1'b0;
-wire [7:0] zio_D = cpu1_A[7:0] == 8'h81 ? dip_sw[7:0] | zin2 : cpu1_A[7:0] == 8'h82 ? dip_sw[15:8] :
-                   cpu1_A[7:0] == 8'h83 ? zin0 : cpu1_A[7:0] == 8'h84 ? zin1 : cpu1_A[7:0] == 8'h90 ? z_lat1 : 8'hFF;
+reg        z_irq_en = 1'b0, z_flip_d = 1'b1, z_snmi_en = 1'b0, e_flip = 1'b0;
+wire [7:0] zio_D = cpu1_A[7:0] == 8'h81 ? in_ports[23:16] : cpu1_A[7:0] == 8'h82 ? in_ports[31:24] :      // DSW0 / DSW1
+                   cpu1_A[7:0] == 8'h83 ? in_ports[7:0] : cpu1_A[7:0] == 8'h84 ? in_ports[15:8] :        // IN0 / IN1
+                   cpu1_A[7:0] == 8'h90 ? z_lat1 : 8'hFF;
 wire       z_wr1 = cen_cpu & zod & cpu1_mem_valid & ~cpu1_WR_n;
 wire       z_wr2 = cen_cpu & zod & cpu2_mem_valid & ~cpu2_WR_n;
 
 always_ff @(posedge clk_49m) begin
 	if (!reset) begin
-		z_nmi_en <= 0; z_irq_en <= 0; z_irq <= 0; z_pend <= 0; z_snmi_en <= 0; z_flip_d <= 1'b1;
+		z_nmi_en <= 0; z_irq_en <= 0; z_irq <= 0; z_pend <= 0; z_snmi_en <= 0; z_flip_d <= 1'b1; e_flip <= 1'b0;
 	end else begin
 		if (z_wr1) case (cpu1_A)
 			16'h6090: begin z_lat0 <= cpu1_Dout; z_pend <= 1'b1; end
 			16'h7100: z_nmi_en <= ~cpu1_Dout[0];
-			16'h7200: z_flip_d <= cpu1_Dout[0];
-			16'h8000: z_irq_en <= cpu1_Dout[0];
+			16'h7200: begin z_flip_d <= cpu1_Dout[0]; e_flip <= cpu1_Dout[0]; end
+			16'h8000: if (!esp) z_irq_en <= cpu1_Dout[0];
 			default: ;
 		endcase
-		if (zod && vblk && !vblk_prev && z_irq_en) z_irq <= 1'b1;
+		if (zod && vblk && !vblk_prev && (z_irq_en | esp)) z_irq <= 1'b1;
 		else if (~cpu1_IORQ_n & ~cpu1_M1_n) z_irq <= 1'b0;
 		if (z_wr2 && cs2_zlat) z_lat1 <= cpu2_Dout;
 		if (z_wr2 && cs2_znmi) z_snmi_en <= cpu2_Dout[0];
@@ -288,23 +313,31 @@ assign zram2_D = pr_o[5].a_q;
 
 reg [7:0] z_sfreq = 8'd0;
 reg [6:0] z_slines = 7'd0;
+reg [1:0] z_sph = 2'd0;
+wire [6:0] z_sper = (z_sfreq == 8'hC0 || z_sfreq == 8'hFE) ? 7'd65 : (z_sfreq == 8'hF8) ? ((z_sph == 2'd3) ? 7'd8 : 7'd7) : 7'd32;
 always_ff @(posedge clk_49m) begin
 	z_snmi <= 1'b0;
-	if (ay_ioa == 8'h00 || ay_ioa == 8'hC0 || ay_ioa == 8'hE0) z_sfreq <= ay_ioa;
+	if (ay_ioa == 8'h00 || ay_ioa == 8'hC0 || ay_ioa == 8'hE0 || (esp && (ay_ioa == 8'hFE || ay_ioa == 8'hF8))) z_sfreq <= ay_ioa;
 	if (cen_pix && base_h_cnt == 9'd0) begin
-		if (z_slines >= (z_sfreq == 8'hC0 ? 7'd65 : 7'd32)) begin
-			z_slines <= 7'd0;
+		if (z_slines >= z_sper) begin
+			z_slines <= 7'd0; z_sph <= z_sph + 2'd1;
 			z_snmi   <= zod & z_snmi_en & (z_sfreq != 8'h00);
 		end else z_slines <= z_slines + 7'd1;
 	end
 end
 
 wire [7:0] ay_dout;
-wire [9:0] ay_sound;
-assign ay_0_i.rst_n = reset; assign ay_0_i.ce = cen_ay; assign ay_0_i.bdir = cs2_ay_addr | cs2_ay_wr; assign ay_0_i.bc1 = cs2_ay_addr | cs2_ay_rd;
-assign ay_0_i.din = cpu2_Dout; assign ay_0_i.ioa_in = dip_sw[7:0]; assign ay_0_i.iob_in = dip_sw[15:8];
-assign ay_dout = ay_0_o.dout; assign ay_sound = ay_0_o.sound; assign ay_ioa = ay_0_o.ioa_out;
-assign sound = {1'b0, ay_sound, 5'd0};
+assign ay_0_i.rst = ~reset; assign ay_0_i.ce = cen_ay; assign ay_0_i.sel = 1'b1; assign ay_0_i.bc2 = 1'b1;
+assign ay_0_i.bdir = cs2_ay_addr | cs2_ay_wr; assign ay_0_i.bc1 = cs2_ay_addr | cs2_ay_rd;
+assign ay_0_i.din = cpu2_Dout; assign ay_0_i.ioa_in = in_ports[31:24]; assign ay_0_i.iob_in = in_ports[39:32]; assign ay_0_i.ym = 1'b0;   // DSW1 / DSW2
+assign ay_dout = ay_0_o.dout; assign ay_ioa = ay_0_o.ioa_out;
+
+// DC blocker: the AY's legacy output curve sits at mix = -12288 with every channel off (reset value = that idle level, no start-up step).
+// Route level 0.5: ay_x >>> 1
+reg  signed [32:0] ay_dc = -33'sd402653184;
+wire signed [17:0] ay_x  = $signed(ay_0_o.mix) - ay_dc[32:15];
+always @(posedge clk_49m) if (!reset) ay_dc <= -33'sd402653184; else if (cen_ay) ay_dc <= ay_dc + 33'(ay_x);
+assign sound = 16'(ay_x >>> 1);
 
 wire [7:0] cpu2_Din = (~cpu2_IORQ_n) ? (cs2_ay_rd ? ay_dout : 8'hFF) :
                       cs2_rom ? sub_rom_D : cs2_shared ? shared_ram_D_cpu2 : cs2_zram ? zram2_D : cs2_zlat ? z_lat0 :
@@ -324,17 +357,19 @@ assign fgtile_D = fgtile_rom_d;
 
 reg [12:0] bgtile0_addr;
 wire [7:0] bgtile0_D;
-assign bgtile0_rom_a = bgtile0_addr;
+wire [12:0] esp_tile_a, esp_spr_a;
+wire  [7:0] esp_prom_a;
+assign bgtile0_rom_a = esp ? esp_tile_a : bgtile0_addr;
 assign bgtile0_D = bgtile0_rom_d;
 
 reg [12:0] bgtile1_addr;
 wire [7:0] bgtile1_D;
-assign bgtile1_rom_a = bgtile1_addr;
+assign bgtile1_rom_a = esp ? esp_tile_a : bgtile1_addr;
 assign bgtile1_D = bgtile1_rom_d;
 
 reg [12:0] sprite_addr;
 wire [7:0] sprite0_D, sprite1_D;
-assign sprite_rom_a = sprite_addr;
+assign sprite_rom_a = esp ? esp_spr_a : sprite_addr;
 assign sprite0_D = sprite0_rom_d;
 assign sprite1_D = sprite1_rom_d;
 
@@ -345,14 +380,21 @@ assign prom_b_D = prom_b_d;
 assign prom_unk_a = 8'd0;
 assign prom_unk_D = prom_unk_d;
 
-reg [7:0] fg_lb_0  [0:255];
-reg [7:0] fg_lb_1  [0:255];
-reg [7:0] bg0_lb_0 [0:255];
-reg [7:0] bg0_lb_1 [0:255];
-reg [7:0] bg1_lb_0 [0:255];
-reg [7:0] bg1_lb_1 [0:255];
-reg [7:0] spr_lb_0 [0:255];
-reg [7:0] spr_lb_1 [0:255];
+// Line buffers (two pages each) live in the dispatcher's RAM pool: FG / BG0 / BG1 = pr 7 / 8 / 9, sprites = pr 6
+// (shared with the OVG-40c line buffer; one board runs at a time). Render writes page lb_page on port A, the display
+// reads page ~lb_page on port B (one clock to q, inside the 8-clock pixel).
+// Tile layers: the DRAW state hands its 8 pixels to this writer, which writes one a clock (lbw_n counts down).
+reg [63:0] lbw_d;
+reg  [7:0] lbw_x;
+reg        lbw_pg;
+reg  [1:0] lbw_layer;
+reg  [3:0] lbw_n;
+wire [2:0] lbw_k = 3'd0 - lbw_n[2:0];                  // 8 -> 0, 7 -> 1, ... 1 -> 7
+// Sprites: taken bit per pixel and page (cleared in one clock at S_SPR_INIT; the first sprite pixel wins)
+reg [255:0] occ0, occ1;
+reg        spr_we;
+reg  [8:0] spr_waddr;
+reg  [7:0] spr_wd;
 
 reg lb_page;
 
@@ -405,10 +447,15 @@ wire [2:0] rx_fine = rx[2:0];
 reg wait_cycle;
 
 always_ff @(posedge clk_49m) begin
+	if (lbw_n != 4'd0) lbw_n <= lbw_n - 4'd1;
+	spr_we <= 1'b0;
 	if (!reset) begin
 		rstate <= S_IDLE;
 		rx <= 0;
 		wait_cycle <= 0;
+		lbw_n <= 4'd0;
+		occ0 <= '0;
+		occ1 <= '0;
 	end else if (rstate == S_IDLE) begin
 		wait_cycle <= 0;
 		if (cen_pix && base_h_cnt == 9'd0 && v_cnt_rot >= 9'd15 && v_cnt_rot < 9'd241) begin
@@ -464,45 +511,25 @@ always_ff @(posedge clk_49m) begin
 				ba = r_byte_a;
 				bb = fgtile_D;
 				if (r_flipx) begin
-					if (lb_page) begin
-						fg_lb_1[rx+7] <= {r_color, ba[7], ba[3]};
-						fg_lb_1[rx+6] <= {r_color, ba[6], ba[2]};
-						fg_lb_1[rx+5] <= {r_color, ba[5], ba[1]};
-						fg_lb_1[rx+4] <= {r_color, ba[4], ba[0]};
-						fg_lb_1[rx+3] <= {r_color, bb[7], bb[3]};
-						fg_lb_1[rx+2] <= {r_color, bb[6], bb[2]};
-						fg_lb_1[rx+1] <= {r_color, bb[5], bb[1]};
-						fg_lb_1[rx+0] <= {r_color, bb[4], bb[0]};
-					end else begin
-						fg_lb_0[rx+7] <= {r_color, ba[7], ba[3]};
-						fg_lb_0[rx+6] <= {r_color, ba[6], ba[2]};
-						fg_lb_0[rx+5] <= {r_color, ba[5], ba[1]};
-						fg_lb_0[rx+4] <= {r_color, ba[4], ba[0]};
-						fg_lb_0[rx+3] <= {r_color, bb[7], bb[3]};
-						fg_lb_0[rx+2] <= {r_color, bb[6], bb[2]};
-						fg_lb_0[rx+1] <= {r_color, bb[5], bb[1]};
-						fg_lb_0[rx+0] <= {r_color, bb[4], bb[0]};
-					end
+					lbw_d[56 +: 8] <= {r_color, ba[7], ba[3]};
+					lbw_d[48 +: 8] <= {r_color, ba[6], ba[2]};
+					lbw_d[40 +: 8] <= {r_color, ba[5], ba[1]};
+					lbw_d[32 +: 8] <= {r_color, ba[4], ba[0]};
+					lbw_d[24 +: 8] <= {r_color, bb[7], bb[3]};
+					lbw_d[16 +: 8] <= {r_color, bb[6], bb[2]};
+					lbw_d[8 +: 8] <= {r_color, bb[5], bb[1]};
+					lbw_d[0 +: 8] <= {r_color, bb[4], bb[0]};
+					lbw_x <= rx[7:0]; lbw_pg <= lb_page; lbw_layer <= 2'd0; lbw_n <= 4'd8;
 				end else begin
-					if (lb_page) begin
-						fg_lb_1[rx+7] <= {r_color, bb[4], bb[0]};
-						fg_lb_1[rx+6] <= {r_color, bb[5], bb[1]};
-						fg_lb_1[rx+5] <= {r_color, bb[6], bb[2]};
-						fg_lb_1[rx+4] <= {r_color, bb[7], bb[3]};
-						fg_lb_1[rx+3] <= {r_color, ba[4], ba[0]};
-						fg_lb_1[rx+2] <= {r_color, ba[5], ba[1]};
-						fg_lb_1[rx+1] <= {r_color, ba[6], ba[2]};
-						fg_lb_1[rx+0] <= {r_color, ba[7], ba[3]};
-					end else begin
-						fg_lb_0[rx+7] <= {r_color, bb[4], bb[0]};
-						fg_lb_0[rx+6] <= {r_color, bb[5], bb[1]};
-						fg_lb_0[rx+5] <= {r_color, bb[6], bb[2]};
-						fg_lb_0[rx+4] <= {r_color, bb[7], bb[3]};
-						fg_lb_0[rx+3] <= {r_color, ba[4], ba[0]};
-						fg_lb_0[rx+2] <= {r_color, ba[5], ba[1]};
-						fg_lb_0[rx+1] <= {r_color, ba[6], ba[2]};
-						fg_lb_0[rx+0] <= {r_color, ba[7], ba[3]};
-					end
+					lbw_d[56 +: 8] <= {r_color, bb[4], bb[0]};
+					lbw_d[48 +: 8] <= {r_color, bb[5], bb[1]};
+					lbw_d[40 +: 8] <= {r_color, bb[6], bb[2]};
+					lbw_d[32 +: 8] <= {r_color, bb[7], bb[3]};
+					lbw_d[24 +: 8] <= {r_color, ba[4], ba[0]};
+					lbw_d[16 +: 8] <= {r_color, ba[5], ba[1]};
+					lbw_d[8 +: 8] <= {r_color, ba[6], ba[2]};
+					lbw_d[0 +: 8] <= {r_color, ba[7], ba[3]};
+					lbw_x <= rx[7:0]; lbw_pg <= lb_page; lbw_layer <= 2'd0; lbw_n <= 4'd8;
 				end
 			end
 			rx <= rx + 9'd8;
@@ -574,45 +601,25 @@ always_ff @(posedge clk_49m) begin
 				ba = r_byte_a;
 				bb = bgtile0_D;
 				if (r_flipx) begin
-					if (lb_page) begin
-						bg0_lb_1[rx+7] <= {r_color, ba[7], ba[3]};
-						bg0_lb_1[rx+6] <= {r_color, ba[6], ba[2]};
-						bg0_lb_1[rx+5] <= {r_color, ba[5], ba[1]};
-						bg0_lb_1[rx+4] <= {r_color, ba[4], ba[0]};
-						bg0_lb_1[rx+3] <= {r_color, bb[7], bb[3]};
-						bg0_lb_1[rx+2] <= {r_color, bb[6], bb[2]};
-						bg0_lb_1[rx+1] <= {r_color, bb[5], bb[1]};
-						bg0_lb_1[rx+0] <= {r_color, bb[4], bb[0]};
-					end else begin
-						bg0_lb_0[rx+7] <= {r_color, ba[7], ba[3]};
-						bg0_lb_0[rx+6] <= {r_color, ba[6], ba[2]};
-						bg0_lb_0[rx+5] <= {r_color, ba[5], ba[1]};
-						bg0_lb_0[rx+4] <= {r_color, ba[4], ba[0]};
-						bg0_lb_0[rx+3] <= {r_color, bb[7], bb[3]};
-						bg0_lb_0[rx+2] <= {r_color, bb[6], bb[2]};
-						bg0_lb_0[rx+1] <= {r_color, bb[5], bb[1]};
-						bg0_lb_0[rx+0] <= {r_color, bb[4], bb[0]};
-					end
+					lbw_d[56 +: 8] <= {r_color, ba[7], ba[3]};
+					lbw_d[48 +: 8] <= {r_color, ba[6], ba[2]};
+					lbw_d[40 +: 8] <= {r_color, ba[5], ba[1]};
+					lbw_d[32 +: 8] <= {r_color, ba[4], ba[0]};
+					lbw_d[24 +: 8] <= {r_color, bb[7], bb[3]};
+					lbw_d[16 +: 8] <= {r_color, bb[6], bb[2]};
+					lbw_d[8 +: 8] <= {r_color, bb[5], bb[1]};
+					lbw_d[0 +: 8] <= {r_color, bb[4], bb[0]};
+					lbw_x <= rx[7:0]; lbw_pg <= lb_page; lbw_layer <= 2'd1; lbw_n <= 4'd8;
 				end else begin
-					if (lb_page) begin
-						bg0_lb_1[rx+7] <= {r_color, bb[4], bb[0]};
-						bg0_lb_1[rx+6] <= {r_color, bb[5], bb[1]};
-						bg0_lb_1[rx+5] <= {r_color, bb[6], bb[2]};
-						bg0_lb_1[rx+4] <= {r_color, bb[7], bb[3]};
-						bg0_lb_1[rx+3] <= {r_color, ba[4], ba[0]};
-						bg0_lb_1[rx+2] <= {r_color, ba[5], ba[1]};
-						bg0_lb_1[rx+1] <= {r_color, ba[6], ba[2]};
-						bg0_lb_1[rx+0] <= {r_color, ba[7], ba[3]};
-					end else begin
-						bg0_lb_0[rx+7] <= {r_color, bb[4], bb[0]};
-						bg0_lb_0[rx+6] <= {r_color, bb[5], bb[1]};
-						bg0_lb_0[rx+5] <= {r_color, bb[6], bb[2]};
-						bg0_lb_0[rx+4] <= {r_color, bb[7], bb[3]};
-						bg0_lb_0[rx+3] <= {r_color, ba[4], ba[0]};
-						bg0_lb_0[rx+2] <= {r_color, ba[5], ba[1]};
-						bg0_lb_0[rx+1] <= {r_color, ba[6], ba[2]};
-						bg0_lb_0[rx+0] <= {r_color, ba[7], ba[3]};
-					end
+					lbw_d[56 +: 8] <= {r_color, bb[4], bb[0]};
+					lbw_d[48 +: 8] <= {r_color, bb[5], bb[1]};
+					lbw_d[40 +: 8] <= {r_color, bb[6], bb[2]};
+					lbw_d[32 +: 8] <= {r_color, bb[7], bb[3]};
+					lbw_d[24 +: 8] <= {r_color, ba[4], ba[0]};
+					lbw_d[16 +: 8] <= {r_color, ba[5], ba[1]};
+					lbw_d[8 +: 8] <= {r_color, ba[6], ba[2]};
+					lbw_d[0 +: 8] <= {r_color, ba[7], ba[3]};
+					lbw_x <= rx[7:0]; lbw_pg <= lb_page; lbw_layer <= 2'd1; lbw_n <= 4'd8;
 				end
 			end
 			rx <= rx + 9'd8;
@@ -684,45 +691,25 @@ always_ff @(posedge clk_49m) begin
 				ba = r_byte_a;
 				bb = bgtile1_D;
 				if (r_flipx) begin
-					if (lb_page) begin
-						bg1_lb_1[rx+7] <= {r_color, ba[7], ba[3]};
-						bg1_lb_1[rx+6] <= {r_color, ba[6], ba[2]};
-						bg1_lb_1[rx+5] <= {r_color, ba[5], ba[1]};
-						bg1_lb_1[rx+4] <= {r_color, ba[4], ba[0]};
-						bg1_lb_1[rx+3] <= {r_color, bb[7], bb[3]};
-						bg1_lb_1[rx+2] <= {r_color, bb[6], bb[2]};
-						bg1_lb_1[rx+1] <= {r_color, bb[5], bb[1]};
-						bg1_lb_1[rx+0] <= {r_color, bb[4], bb[0]};
-					end else begin
-						bg1_lb_0[rx+7] <= {r_color, ba[7], ba[3]};
-						bg1_lb_0[rx+6] <= {r_color, ba[6], ba[2]};
-						bg1_lb_0[rx+5] <= {r_color, ba[5], ba[1]};
-						bg1_lb_0[rx+4] <= {r_color, ba[4], ba[0]};
-						bg1_lb_0[rx+3] <= {r_color, bb[7], bb[3]};
-						bg1_lb_0[rx+2] <= {r_color, bb[6], bb[2]};
-						bg1_lb_0[rx+1] <= {r_color, bb[5], bb[1]};
-						bg1_lb_0[rx+0] <= {r_color, bb[4], bb[0]};
-					end
+					lbw_d[56 +: 8] <= {r_color, ba[7], ba[3]};
+					lbw_d[48 +: 8] <= {r_color, ba[6], ba[2]};
+					lbw_d[40 +: 8] <= {r_color, ba[5], ba[1]};
+					lbw_d[32 +: 8] <= {r_color, ba[4], ba[0]};
+					lbw_d[24 +: 8] <= {r_color, bb[7], bb[3]};
+					lbw_d[16 +: 8] <= {r_color, bb[6], bb[2]};
+					lbw_d[8 +: 8] <= {r_color, bb[5], bb[1]};
+					lbw_d[0 +: 8] <= {r_color, bb[4], bb[0]};
+					lbw_x <= rx[7:0]; lbw_pg <= lb_page; lbw_layer <= 2'd2; lbw_n <= 4'd8;
 				end else begin
-					if (lb_page) begin
-						bg1_lb_1[rx+7] <= {r_color, bb[4], bb[0]};
-						bg1_lb_1[rx+6] <= {r_color, bb[5], bb[1]};
-						bg1_lb_1[rx+5] <= {r_color, bb[6], bb[2]};
-						bg1_lb_1[rx+4] <= {r_color, bb[7], bb[3]};
-						bg1_lb_1[rx+3] <= {r_color, ba[4], ba[0]};
-						bg1_lb_1[rx+2] <= {r_color, ba[5], ba[1]};
-						bg1_lb_1[rx+1] <= {r_color, ba[6], ba[2]};
-						bg1_lb_1[rx+0] <= {r_color, ba[7], ba[3]};
-					end else begin
-						bg1_lb_0[rx+7] <= {r_color, bb[4], bb[0]};
-						bg1_lb_0[rx+6] <= {r_color, bb[5], bb[1]};
-						bg1_lb_0[rx+5] <= {r_color, bb[6], bb[2]};
-						bg1_lb_0[rx+4] <= {r_color, bb[7], bb[3]};
-						bg1_lb_0[rx+3] <= {r_color, ba[4], ba[0]};
-						bg1_lb_0[rx+2] <= {r_color, ba[5], ba[1]};
-						bg1_lb_0[rx+1] <= {r_color, ba[6], ba[2]};
-						bg1_lb_0[rx+0] <= {r_color, ba[7], ba[3]};
-					end
+					lbw_d[56 +: 8] <= {r_color, bb[4], bb[0]};
+					lbw_d[48 +: 8] <= {r_color, bb[5], bb[1]};
+					lbw_d[40 +: 8] <= {r_color, bb[6], bb[2]};
+					lbw_d[32 +: 8] <= {r_color, bb[7], bb[3]};
+					lbw_d[24 +: 8] <= {r_color, ba[4], ba[0]};
+					lbw_d[16 +: 8] <= {r_color, ba[5], ba[1]};
+					lbw_d[8 +: 8] <= {r_color, ba[6], ba[2]};
+					lbw_d[0 +: 8] <= {r_color, ba[7], ba[3]};
+					lbw_x <= rx[7:0]; lbw_pg <= lb_page; lbw_layer <= 2'd2; lbw_n <= 4'd8;
 				end
 			end
 			rx <= rx + 9'd8;
@@ -734,11 +721,8 @@ always_ff @(posedge clk_49m) begin
 		end
 
 		S_SPR_INIT: begin
-			if (lb_page) begin
-				for (integer i = 0; i < 256; i = i + 1) spr_lb_1[i] <= 8'd0;
-			end else begin
-				for (integer i = 0; i < 256; i = i + 1) spr_lb_0[i] <= 8'd0;
-			end
+			if (lb_page) occ1 <= '0;
+			else         occ0 <= '0;
 			spr_idx <= 0;
 			spr_state <= 0;
 			rstate <= S_SPR_RUN;
@@ -865,12 +849,12 @@ always_ff @(posedge clk_49m) begin
 					bx = spr_flipx ? spr_col[1:0] : (3'd3 - spr_col[1:0]);
 					pval = {spr_byte_a[bx + 4], spr_byte_a[bx]};
 					xpos = rot_flip ? ((8'd240 - spr_x) + {4'd0, spr_col}) : (spr_x + {4'd0, spr_col});
-					if (lb_page) begin
-						if (pval != 2'd0 && spr_lb_1[xpos] == 8'd0)
-							spr_lb_1[xpos] <= {spr_color, pval};
-					end else begin
-						if (pval != 2'd0 && spr_lb_0[xpos] == 8'd0)
-							spr_lb_0[xpos] <= {spr_color, pval};
+					if (pval != 2'd0 && !(lb_page ? occ1[xpos] : occ0[xpos])) begin
+						if (lb_page) occ1[xpos] <= 1'b1;
+						else         occ0[xpos] <= 1'b1;
+						spr_we <= 1'b1;
+						spr_waddr <= {lb_page, xpos};
+						spr_wd <= {spr_color, pval};
 					end
 				end
 				if (spr_col == 4'd15) begin
@@ -910,10 +894,26 @@ always_ff @(posedge clk_49m) begin
 end
 
 wire [7:0] disp_x = 8'd255 - h_cnt_rot[7:0];
-wire [7:0] fg_pix  = lb_page ? fg_lb_0[disp_x]  : fg_lb_1[disp_x];
-wire [7:0] bg0_pix = lb_page ? bg0_lb_0[disp_x] : bg0_lb_1[disp_x];
-wire [7:0] bg1_pix = lb_page ? bg1_lb_0[disp_x] : bg1_lb_1[disp_x];
-wire [7:0] spr_pix = lb_page ? spr_lb_0[disp_x] : spr_lb_1[disp_x];
+reg spr_vis;
+always_ff @(posedge clk_49m) spr_vis <= lb_page ? occ0[disp_x] : occ1[disp_x];
+wire [7:0] fg_pix  = pr_o[7].b_q;
+wire [7:0] bg0_pix = pr_o[8].b_q;
+wire [7:0] bg1_pix = pr_o[9].b_q;
+wire [7:0] spr_pix = spr_vis ? pr_o[6].b_q : 8'd0;
+
+// line buffers in the pool: port A = render page writes, port B = display page reads
+wire [8:0] lbw_a  = {lbw_pg, lbw_x + {5'd0, lbw_k}};
+wire [7:0] lbw_q  = lbw_d[{lbw_k, 3'b000} +: 8];
+wire [8:0] lbd_a  = {~lb_page, disp_x};
+assign pr_i[6] = ovg ? ovg_lb_i : esp ? esp_lb_i : vs_spr_i;
+assign vs_spr_i.a_addr = {7'd0, spr_waddr}; assign vs_spr_i.a_d = spr_wd; assign vs_spr_i.a_we = spr_we;
+assign vs_spr_i.b_addr = {7'd0, lbd_a};    assign vs_spr_i.b_d = 8'd0;   assign vs_spr_i.b_we = 1'b0;
+assign pr_i[7].a_addr = {7'd0, lbw_a}; assign pr_i[7].a_d = lbw_q; assign pr_i[7].a_we = lbw_n != 4'd0 && lbw_layer == 2'd0;
+assign pr_i[7].b_addr = {7'd0, lbd_a}; assign pr_i[7].b_d = 8'd0;  assign pr_i[7].b_we = 1'b0;
+assign pr_i[8].a_addr = {7'd0, lbw_a}; assign pr_i[8].a_d = lbw_q; assign pr_i[8].a_we = lbw_n != 4'd0 && lbw_layer == 2'd1;
+assign pr_i[8].b_addr = {7'd0, lbd_a}; assign pr_i[8].b_d = 8'd0;  assign pr_i[8].b_we = 1'b0;
+assign pr_i[9].a_addr = {7'd0, lbw_a}; assign pr_i[9].a_d = lbw_q; assign pr_i[9].a_we = lbw_n != 4'd0 && lbw_layer == 2'd2;
+assign pr_i[9].b_addr = {7'd0, lbd_a}; assign pr_i[9].b_d = 8'd0;  assign pr_i[9].b_we = 1'b0;
 
 wire fg_opaque  = (fg_pix[1:0]  != 2'd0);
 wire bg0_opaque = (bg0_pix[1:0] != 2'd0);
@@ -985,11 +985,34 @@ Vastar_OVG40C ovg_pcb
 	.green(ovg_g),
 	.blue(ovg_b),
 	.gfx_rom_a(ovg_gfx_a), .gfx_rom_d(ovg_gfx_d), .prom_a(ovg_prom_a), .prom_d(ovg_prom_d),
-	.obj_i(ovg_pr_i[0]), .fg_i(ovg_pr_i[1]), .bg_i(ovg_pr_i[2]), .lb_i(pr_i[6]),
+	.obj_i(ovg_pr_i[0]), .fg_i(ovg_pr_i[1]), .bg_i(ovg_pr_i[2]), .lb_i(ovg_lb_i),
 	.obj_o(pr_o[0]), .fg_o(pr_o[1]), .bg_o(pr_o[2]), .lb_o(pr_o[6])
 );
 
-assign prom_a = prom_addr;
+assign prom_a = esp ? esp_prom_a : prom_addr;
+
+// Net Wars hiscore entries in V RAM take its renderer port B during a hiscore access
+ram_pool_pkg::pram_i_t esp_v_i;
+wire hs_ev_take = hs_access & hs_ev;
+assign esp_pr_i[0].a_addr = esp_v_i.a_addr; assign esp_pr_i[0].a_d = esp_v_i.a_d; assign esp_pr_i[0].a_we = esp_v_i.a_we;
+assign esp_pr_i[0].b_addr = hs_ev_take ? {5'd0, hs_address[10:0]} : esp_v_i.b_addr;
+assign esp_pr_i[0].b_d = hs_data_in; assign esp_pr_i[0].b_we = hs_ev_take & hs_write;
+
+// Espial video board (instead of the OVG-40c) on the Zodiack CPU board; tiles 0x10000 = bgtile_rom1 (low 8K),
+// 0x12000 = bgtile_rom0 (high); sprites in the sprite0 block (planes at 0 / 0x1000); PROMs = R / G blocks
+espial_video esp_pcb
+(
+	.clk(clk_49m), .reset(reset), .netwars(esp_nw),
+	.cpu_A(cpu1_A), .cpu_Dout(cpu1_Dout), .cpu_mem_valid(cpu1_mem_valid & esp), .cpu_wr(~cpu1_WR_n),
+	.cs(esp_cs), .cpu_Din(esp_D),
+	.cen_pix(cen_pix), .h(base_h_cnt), .v(v_cnt), .game_flip(e_flip), .crt_flip(crt_flip),
+	.red(rgb8_r), .green(rgb8_g), .blue(rgb8_b),
+	.tile_a(esp_tile_a), .tile_lo_d(bgtile1_rom_d), .tile_hi_d(bgtile0_rom_d),
+	.spr_a(esp_spr_a), .spr_d(sprite0_rom_d),
+	.prom_a(esp_prom_a), .prom_1_d(prom_r_d), .prom_2_d(prom_g_d),
+	.v_i(esp_v_i), .a_i(esp_pr_i[1]), .c_i(esp_pr_i[2]), .lb_i(esp_lb_i),
+	.v_o(pr_o[0]), .a_o(pr_o[1]), .c_o(pr_o[2]), .lb_o(pr_o[6])
+);
 assign z80_i[0].reset_n = reset; assign z80_i[0].ce = cen_cpu & ~pause; assign z80_i[0].int_n = ~z_irq; assign z80_i[0].nmi_n = ~cpu1_nmi;
 assign z80_i[0].di = cpu1_Din;
 assign z80_i[1].reset_n = reset & ~cpu2_rst; assign z80_i[1].ce = cen_cpu & ~pause; assign z80_i[1].int_n = ~(zod ? z_pend : cpu2_irq); assign z80_i[1].nmi_n = ~z_snmi;
