@@ -36,12 +36,15 @@ typedef struct packed {
 
 // Z80 (t80sv_T80s, as z80_i_t) with RESET_n on the bus: Konami82's board watchdogs reset the main and sound CPUs.
 // wait_n = WAIT_n; a dispatcher connects it only on slots whose board drives it (others leave the pin open)
+// busrq_n / busak_n = BUSRQ_n / BUSAK_n (bus masters, e.g. the Astrocade pattern board). t80sv_z80r honours wait_n / busrq_n
+// only with WAIT_PIN / BUSRQ_PIN = 1 (default 0 = tied off as before: boards that build z80r_i_t from '0 are unchanged)
 typedef struct packed {
     logic        reset_n;
     logic        ce;
     logic        wait_n;
     logic        int_n;
     logic        nmi_n;
+    logic        busrq_n;
     logic  [7:0] di;
 } z80r_i_t;
 
@@ -54,6 +57,7 @@ typedef struct packed {
     logic        rd_n;
     logic        wr_n;
     logic        rfsh_n;
+    logic        busak_n;
 } z80r_o_t;
 
 // MC6809E (mc6809is; DMABREQ inactive) with RESET and HALT on the bus: Konami82's board watchdogs, Qix's OSD pause (HALT).
@@ -411,6 +415,7 @@ typedef struct packed {
     logic        ce;
     logic        nmi_n;
     logic  [7:0] ext_din;
+    logic        irq_n;      // external /IRQ pin (rp2a03 EXT_IRQ = 1; ignored with EXT_IRQ = 0, the default): 1 = idle
 } rp2a03_i_t;
 
 typedef struct packed {
@@ -420,6 +425,85 @@ typedef struct packed {
     logic [15:0] aux_a;
     logic [15:0] aux_b;
 } rp2a03_o_t;
+
+// RP2C0x Ricoh RGB PPU (rtl/rodimus/rp2c0xsv, ours; wrapper rp2c0xsv_fleet).  One pair covers the PPU and its palette helper.
+//   i: rst_n = /RST pin (warm reset), por = power-on, model = run-time PPU type (one rbf, many PPUs), ce_m = ONE PULSE PER MASTER TICK (21.477 MHz; the chip divides by
+//      4 itself, PHASE parameter = the divider alignment), cs / a / rw / m2 / din = CPU bus (cs = board decode of
+//      $2000-$3FFF; m2 = the 2A03's phi2; an access executes on the tick where cs & m2 falls), vd_i = PPU data bus in,
+//      pal_we / pal_a / pal_d = palette ROM load (0xC0 bytes R,G,B per colour, values 0-7; MRA ROM, not in the RTL).
+//   o: dout = CPU read data (combinational, valid while cs & rw), int_n = /NMI (active low), va / ale / rd_n / wr_n /
+//      vd_o / vd_oe = the PPU pins (ALE dot: full address on va; board latch = vaddr), vaddr = externally latched PPU
+//      address (mappers watch vaddr[12]), col / emph = palette index + emphasis, r / g / b = 3-bit DAC levels,
+//      r8 / g8 / b8 = 8-bit expansion (registered one clk after col / emph), dot / line = beam position, hblank /
+//      vblank / hsync / vsync / csync (active high) and pix_ce (one clk per dot) / in_picture (256 x 240 picture).
+typedef struct packed {
+    logic        rst_n;
+    logic        por;
+    logic  [2:0] model;     // run-time MODEL (0 2C02, 1 2C03B, 2 2C04, 3-6 2C05-01..04) when MODEL_RT = 1
+    logic        ce_m;
+    logic        cs;
+    logic  [2:0] a;
+    logic        rw;
+    logic        m2;
+    logic  [7:0] din;
+    logic  [7:0] vd_i;
+    logic        pal_we;
+    logic  [7:0] pal_a;
+    logic  [7:0] pal_d;
+} rp2c0x_i_t;
+
+typedef struct packed {
+    logic  [7:0] dout;
+    logic        int_n;
+    logic [13:0] va;
+    logic        ale;
+    logic        rd_n;
+    logic        wr_n;
+    logic  [7:0] vd_o;
+    logic        vd_oe;
+    logic [13:0] vaddr;
+    logic  [5:0] col;
+    logic  [2:0] emph;
+    logic  [2:0] r;
+    logic  [2:0] g;
+    logic  [2:0] b;
+    logic  [7:0] r8;
+    logic  [7:0] g8;
+    logic  [7:0] b8;
+    logic  [8:0] dot;
+    logic  [8:0] line;
+    logic        hblank;
+    logic        vblank;
+    logic        hsync;
+    logic        vsync;
+    logic        csync;
+    logic        pix_ce;
+    logic        in_picture;
+    logic [13:0] la_addr;    // CHR look-ahead: address of a coming pattern fetch (3-5 dots ahead), or v after $2006 / $2007
+    logic        la_valid;   // one-clock pulse: la_addr is new
+    logic        la_cpu;     // 1: la_addr is v for the next $2007 buffer refill (not a rendering fetch)
+    logic        cpu_rd;     // the PPU-bus read in progress is the $2007 buffer refill
+} rp2c0x_o_t;
+
+// RP5H01 security PROM (rtl/rodimus/rp5h01, ours). por = power-on (counter 0, 6-bit mode), ce_n = /CE (low = enabled;
+// while high every pin is ignored and both outputs read 1), reset (0->1 clears the counter), clock (1->0 counts),
+// test (1 = 7-bit counter mode); rom_we / rom_a / rom_d = the 16 PROM bytes (MRA, 128-bit overdump).
+// o: data = bit (7 - counter[2:0]) of byte (counter & mode) >> 3, counter = counter bit 5
+typedef struct packed {
+    logic        por;
+    logic        ce_n;
+    logic        reset;
+    logic        clock;
+    logic        test;
+    logic        rom_we;
+    logic  [3:0] rom_a;
+    logic  [7:0] rom_d;
+} rp5h01_i_t;
+
+typedef struct packed {
+    logic        data;
+    logic        counter;
+} rp5h01_o_t;
 
 // Williams special chip / blitter (rtl/rodimus/williams_sc): remap_* go to the dispatcher's remap PROM block
 typedef struct packed {
@@ -896,11 +980,96 @@ typedef struct packed {
     logic  [7:0] din;
     logic        clk_ce;
     logic  [2:0] gate;
+    logic        rd_en;        // read strobe (one clock); write-only users tie 0
+    logic  [2:0] clk_ce_each;  // per-counter CLK n enables, OR'd with clk_ce (Sente 6VB: counter 0 on its own clock); 0 = all on clk_ce
 } pit8253_i_t;
 
 typedef struct packed {
     logic  [2:0] out;
+    logic  [7:0] dout;         // read data for a (valid while rd_en)
 } pit8253_o_t;
+
+// 6850 ACIA (rtl/rodimus/acia6850, ours). rst = power-on state (on the bus); wr / rd = 1-clk strobes (read side effects
+// at the rd clock); rs 0 = control / status, 1 = data; txc_ce = TxC falling edge, txc_re = TxC rising edge (tie 0 if
+// unused: CTS / DCD then reach IRQ at the next falling edge), rxc_ce = RxC rising edge
+typedef struct packed {
+    logic        rst;
+    logic        cs;
+    logic        wr;
+    logic        rd;
+    logic        rs;
+    logic  [7:0] din;
+    logic        txc_ce;
+    logic        txc_re;
+    logic        rxc_ce;
+    logic        cts_n;
+    logic        dcd_n;
+    logic        rxd;
+} acia6850_i_t;
+typedef struct packed {
+    logic  [7:0] dout;
+    logic        txd;
+    logic        rts_n;
+    logic        irq_n;
+} acia6850_o_t;
+
+// Xicor X2212 256 x 4 NOVRAM (rtl/rodimus/x2212, ours). rst = power-on state; we = 1-clk write strobe; dout registered
+// (one clock after a); store_n / recall_n act on falling edges, copy takes 257 clocks (busy: no bus / nv access and no new
+// store / recall edge meanwhile); nv_* = a second port onto the E2 array for the MiSTer NVRAM load / save (nv_dout one
+// clock after nv_a)
+typedef struct packed {
+    logic        rst;
+    logic        cs;
+    logic        we;
+    logic  [7:0] a;
+    logic  [3:0] din;
+    logic        store_n;
+    logic        recall_n;
+    logic  [7:0] nv_a;
+    logic  [3:0] nv_din;
+    logic        nv_we;
+} x2212_i_t;
+typedef struct packed {
+    logic  [3:0] dout;
+    logic        busy;
+    logic  [3:0] nv_dout;
+} x2212_o_t;
+
+// National MM5837 digital noise source (rtl/rodimus/mm5837, ours). ce = one pulse per shift clock (rate from VDD: the
+// chip README's table)
+typedef struct packed {
+    logic        rst;
+    logic        ce;
+} mm5837_i_t;
+typedef struct packed {
+    logic        out;
+} mm5837_o_t;
+
+// Curtis CEM3394 synthesizer voices (rtl/rodimus/cem3394, ours): one module serves VOICES (1..6, instance parameter)
+// voices time-multiplexed. rst = power-on state; wr = 1-clk queued DAC write (voice, rsel = control input 0 VCO freq,
+// 1 final gain, 2 resonance, 3 filter freq, 4 mixer balance, 5 mod amount, 6 pulse width, 7 wave select; dac = 12-bit
+// code); ext_in = external input, signed, +-32768 = +-1.0, sampled once per frame; cal_restart / cal_stop = the
+// counter-0 calibration oscillator. smp = 1-clk pulse with a new voice_out (16 bits per voice, voice v at [16v +: 16]) /
+// mono_out; cal_tick = one pulse per calibration period while cal_active
+typedef struct packed {
+    logic        rst;
+    logic        wr;
+    logic  [2:0] voice;
+    logic  [2:0] rsel;
+    logic [11:0] dac;
+    logic [15:0] ext_in;
+    logic        cal_restart;
+    logic        cal_stop;
+} cem3394_i_t;
+typedef struct packed {
+    logic        smp;
+    logic [95:0] voice_out;
+    logic [15:0] mono_out;
+    logic [35:0] cal_max;
+    logic        cal_tick;
+    logic        cal_active;
+    logic        ovf;
+} cem3394_o_t;
 
 // 6532 RIOT (riot6532)
 typedef struct packed {
@@ -2196,15 +2365,20 @@ typedef struct packed {
     logic  [7:0] irq_line;
 } namco_c116_o_t;
 
-// YM3526 OPL / YM3812 OPL2 FM (rtl/rodimus/ym3526sv, ours). rst is on the bus (first field, synchronous, high =
-// power-on reset). ce = chip clock (phiM) enable: one sample per 72 ce (maniach: 3 MHz). cs_n / we_n / rd_n / a0 /
-// din = the chip's bus: a write happens when the /CS + /WR strobe ends, with A0 / D of its last clk (A0 0 = address,
-// 1 = data); rd_n has no effect on these types (dout is live: status for A0 = 0, 0xFF for A0 = 1). ic_n = /IC: a
-// falling edge resets registers, voices and timers (tie 1 if the board never pulses it). opl2 = chip select of a
-// TYPE 2 instance (1 = YM3812, 0 = YM3526), taken while rst is high; ignored by TYPE 0 / 1; last field, so 0 = YM3526 /
-// no change (tie 0 where unused). Outputs: dout = read data, irq_n = /IRQ (timer A / B flags), snd = sound (signed;
-// 32768 = full scale), sample_ce = one clk when snd changes, ovf = sticky: a bus event was dropped (write rate outside
-// the chip README's contract)
+// YM3526 OPL / YM3812 OPL2 / Y8950 MSX-Audio FM (rtl/rodimus/ym3526sv, ours). rst is on the bus (first field,
+// synchronous, high = power-on reset). ce = chip clock (phiM) enable: one sample per 72 ce (maniach: 3 MHz). cs_n / we_n
+// / rd_n / a0 / din = the chip's bus: a write happens when the /CS + /WR strobe ends, with A0 / D of its last clk (A0 0 =
+// address, 1 = data); TYPE 0 / 1 / 2: rd_n has no effect (dout is live: status for A0 = 0, 0xFF for A0 = 1); TYPE 3: a
+// read happens when the /CS + /RD strobe (/WR high) ends (side effects: a status read clears masked timer flags, a read
+// of register 0F moves ADPCM memory). ic_n = /IC: a falling edge resets registers, voices and timers (tie 1 if the board
+// never pulses it). opl2 = chip select of a TYPE 2 instance (1 = YM3812, 0 = YM3526), taken while rst is high; ignored
+// by TYPE 0 / 1 / 3 (tie 0 where unused). TYPE 3 only (tie 0 elsewhere): mem_ack / mem_rd = ADPCM memory answer
+// (mem_rd taken in the clk with mem_ack while mem_req is high), kb_in = keyboard IN0-IN7 (register 05), io_in = IO0-IO3
+// (register 19). Outputs: dout = read data, irq_n = /IRQ (timer A / B flags; TYPE 3 also the ADPCM EOS / BUF RDY flags, per the datasheet), snd = sound (signed; 32768 = full scale;
+// TYPE 3: FM + ADPCM), sample_ce = one clk when snd changes, ovf = sticky: a bus event was dropped or (TYPE 3) the
+// ADPCM memory answered too late (rates outside the chip README's contract); TYPE 3 only (0 elsewhere): mem_req /
+// mem_we / mem_a / mem_wd = ADPCM memory request (held until mem_ack; 21-bit byte address), kb_out / kb_we = keyboard
+// OUT0-OUT7 (register 06) + one-clk write pulse, io_out / io_dir / io_we = I/O port value, direction (1 = out), pulse
 typedef struct packed {
     logic        rst;
     logic        ce;
@@ -2215,6 +2389,10 @@ typedef struct packed {
     logic  [7:0] din;
     logic        ic_n;
     logic        opl2;
+    logic        mem_ack;
+    logic  [7:0] mem_rd;
+    logic  [7:0] kb_in;
+    logic  [3:0] io_in;
 } ym3526_i_t;
 
 typedef struct packed {
@@ -2223,6 +2401,15 @@ typedef struct packed {
     logic signed [15:0] snd;
     logic        sample_ce;
     logic        ovf;
+    logic        mem_req;
+    logic        mem_we;
+    logic [20:0] mem_a;
+    logic  [7:0] mem_wd;
+    logic  [7:0] kb_out;
+    logic        kb_we;
+    logic  [3:0] io_out;
+    logic  [3:0] io_dir;
+    logic        io_we;
 } ym3526_o_t;
 
 // Namco CUS30 waveform sound generator (rtl/rodimus/namco_cus30, ours): 8 voices from a 256-byte wave RAM, per-voice
@@ -2618,5 +2805,330 @@ typedef struct packed {
     logic        cf_n;
     logic        sf_n;
 } upd4701_o_t;
+
+// SNK wave generator (Rodimus_Chips_MiSTer snkwave, rtl/rodimus/snkwave): ce = 8 MHz chip clock enable; wr = one-clock
+// register write, a = A2..A0 of the sound CPU (2 F1, 3 F2, 4-7 W3-W6; 0 / 1 ignored). dout = 4-bit DAC code (linear)
+typedef struct packed {
+    logic        rst;
+    logic        ce;
+    logic        wr;
+    logic  [2:0] a;
+    logic  [7:0] din;
+} snkwave_i_t;
+typedef struct packed {
+    logic  [3:0] dout;
+} snkwave_o_t;
+
+
+// ---- Bally Astrocade: Rodimus_Chips_MiSTer astro_vid / astro_io ----
+// Astrocade video = ADD (address) + DATA custom chips as one pool chip. Owns the 7M / PX / phi clock chain, the
+// video registers 0x00-0x0F + 0x19, the magic function generator, interrupts, the scan and the DRAM address mux.
+// RAM stays in the pool: the chip drives one RAM bus (scan fetch, CPU access, magic RMW), the board routes it.
+typedef struct packed {
+    logic        reset_n;
+    logic        ce_7m;                 // 7.159 MHz enable (fabric / 8)
+    logic        run;                   // 0 = pause: ce_phi held low (CPU / I/O / pattern board stop), the scan runs on
+    logic        flip;                  // MiSTer CRT flip: scan the bitmap in reverse (180 degrees); not on the real chip
+    logic [15:0] a;                     // bus as seen by the chips (CPU, or the pattern board while it owns the bus)
+    logic  [7:0] d;                     // bus write data
+    logic        m1_n;
+    logic        mreq_n;
+    logic        iorq_n;
+    logic        rd_n;
+    logic        wr_n;
+    logic        rfsh_n;
+    logic        lp_hd;                 // light-pen line wired to horizontal drive (wow / gorf): a trigger at every line start
+    logic  [7:0] ram_q;                 // RAM bus read data (one clock after ram_a)
+} astro_vid_i_t;
+
+typedef struct packed {
+    logic        ce_px;                 // PX = 7M / 2 (one game pixel)
+    logic        ce_phi;                // phiG = PX / 2: the CPU / I/O chip / pattern board clock enable
+    logic        wait_n;                // scan has the RAM this cycle (held 1: the collision timing is undocumented)
+    logic        int_n;
+    logic  [7:0] dout;                  // register read / IM2 vector (doe), or video RAM read data (4000-7FFF reads)
+    logic        doe;                   // I/O read of a chip register, or INTA
+    logic [13:0] ram_a;                 // RAM bus: scan or CPU / magic address (0x4000-0x7FFF window)
+    logic  [7:0] ram_d;
+    logic        ram_we;                // 1 clk write strobe
+    logic        ram_cpu;               // this RAM-bus cycle is a CPU / magic access (0 = scan fetch)
+    logic        hd;                    // horizontal drive (once a line)
+    logic        vd;                    // vertical drive (once a frame)
+    logic        hblank;
+    logic        vblank;
+    logic  [8:0] hpos;                  // 7M dot (0 = first visible dot, 0-454)
+    logic  [8:0] vpos;                  // line (0 = first visible line, 0-261)
+    logic  [7:0] bm_y;                  // bitmap line (vpos - 22, wrapped; mirrored inside the visible area when flip)
+    logic        bm_vact;               // bm_y below the VBLANK register (0x0A): bitmap lines
+    logic  [1:0] pix_idx;               // raw 2-bit pixel (sparkle / star logic on wow / gorf)
+    logic  [7:0] pix;                   // colour register value of that pixel (board decodes to RGB on read)
+} astro_vid_o_t;
+
+// Astrocade custom I/O chip. The board decodes chip select (io_0 0x10-0x1F; io_1 0x50-0x58, write only).
+typedef struct packed {
+    logic        reset_n;
+    logic        ce;                    // phi
+    logic        cs;                    // board's port decode
+    logic [15:0] a;
+    logic  [7:0] d;
+    logic        iorq_n;
+    logic        rd_n;
+    logic        wr_n;
+    logic  [7:0] si;                    // switch-matrix row for so_sel (board mux, combinational)
+    logic [31:0] pot;                   // pots 3..0, 8 bits each
+} astro_io_i_t;
+
+typedef struct packed {
+    logic  [7:0] dout;
+    logic        doe;
+    logic  [2:0] so_sel;                // SO line of the current read (0x10-0x17)
+    logic        so_stb;                // 1 clk: SO line so_sel pulsed, data = so_data
+    logic  [7:0] so_data;               // high address byte of the read
+    logic  [5:0] audio;                 // 0-60: sum of the 4 active nibble volumes
+    logic        sample;
+} astro_io_o_t;
+
+// Toaplan BCU tile generator (rtl/rodimus/toaplan_bcu, ours). Host side h_*, offset registers ofs_*; ha_* / ra_* = tile RAM
+// ports (board RAM, one clock to q); rr_* = rom_rows client; lb_* = line buffer (board RAM). late = line not finished
+typedef struct packed {
+    logic        rst;
+    logic        h_stb;
+    logic        h_we;
+    logic  [4:1] h_a;
+    logic  [1:0] h_be;
+    logic [15:0] h_d;
+    logic        ofs_stb;
+    logic        ofs_a;
+    logic [15:0] ha_q;
+    logic [15:0] ra_q;
+    logic  [8:0] kx;
+    logic  [8:0] ky;
+    logic  [8:0] kxf;
+    logic  [8:0] kyf;
+    logic        big;
+    logic [24:0] base;
+    logic        ls;
+    logic  [8:0] ly;
+    logic        rr_gnt;
+    logic        rr_rdy;
+    logic [63:0] rr_q;
+    logic  [3:0] lb_q;
+} toaplan_bcu_i_t;
+typedef struct packed {
+    logic [15:0] h_q;
+    logic        flip;
+    logic [14:0] ha_a;
+    logic  [1:0] ha_we;
+    logic [15:0] ha_d;
+    logic [14:0] ra_a;
+    logic        rr_req;
+    logic [24:0] rr_addr;
+    logic  [8:0] lb_a;
+    logic        lb_we;
+    logic [13:0] lb_d;
+    logic        late;
+} toaplan_bcu_o_t;
+
+// Toaplan FCU sprite generator (rtl/rodimus/toaplan_fcu, ours). As the BCU; copy = start of vblank, busy = hold host off
+typedef struct packed {
+    logic        rst;
+    logic        h_stb;
+    logic        h_we;
+    logic  [2:1] h_a;
+    logic  [1:0] h_be;
+    logic [15:0] h_d;
+    logic        copy;
+    logic [15:0] ha_q;
+    logic [15:0] ra_q;
+    logic        big;
+    logic [24:0] base;
+    logic        ls;
+    logic  [8:0] ly;
+    logic        rr_gnt;
+    logic        rr_rdy;
+    logic [63:0] rr_q;
+    logic        lb_q;
+} toaplan_fcu_i_t;
+typedef struct packed {
+    logic [15:0] h_q;
+    logic        busy;
+    logic [11:0] ha_a;
+    logic  [1:0] ha_we;
+    logic [15:0] ha_d;
+    logic [11:0] ra_a;
+    logic        rr_req;
+    logic [24:0] rr_addr;
+    logic  [8:0] lb_a;
+    logic        lb_we;
+    logic [14:0] lb_d;
+    logic        late;
+} toaplan_fcu_o_t;
+
+// Toaplan video controller (rtl/rodimus/toaplan_vctrl, ours): raster, palette RAM ports pa_* (host) / pb_* (display),
+// line buffer read side, mix, RGB and syncs. DIV (clocks per pixel) stays an instance parameter
+typedef struct packed {
+    logic        rst;
+    logic        h_stb;
+    logic        h_we;
+    logic [14:1] h_a;
+    logic  [1:0] h_be;
+    logic [15:0] h_d;
+    logic [15:0] pa_q;
+    logic [14:0] pb_q;
+    logic  [8:0] htot;
+    logic  [8:0] vtot;
+    logic  [8:0] vtop;
+    logic        flip;
+    logic  [3:0] h_adj;
+    logic  [3:0] v_adj;
+    logic [13:0] lt_q;
+    logic [14:0] ls_q;
+} toaplan_vctrl_i_t;
+typedef struct packed {
+    logic [15:0] h_q;
+    logic        inten;
+    logic [10:0] pa_a;
+    logic  [1:0] pa_we;
+    logic [15:0] pa_d;
+    logic [10:0] pb_a;
+    logic        ce_pix;
+    logic        ls;
+    logic  [8:0] ly;
+    logic        vblank;
+    logic        vbl_start;
+    logic  [8:0] lb_a;
+    logic        lb_bank;
+    logic        lb_clr;
+    logic  [7:0] r;
+    logic  [7:0] g;
+    logic  [7:0] b;
+    logic        hs;
+    logic        vs;
+    logic        hbl;
+    logic        vbl;
+} toaplan_vctrl_o_t;
+
+// Toaplan SCU sprite generator (rtl/rodimus/toaplan_scu, ours): 512 16 x 16 sprites. h_* = the host's sprite RAM access (h_we
+// per byte), ha_* / ra_* = sprite RAM ports (board RAM), copy = start of vblank, busy = hold the host off
+typedef struct packed {
+    logic        rst;
+    logic [10:0] h_a;
+    logic  [1:0] h_we;
+    logic [15:0] h_d;
+    logic        copy;
+    logic [15:0] ha_q;
+    logic [15:0] ra_q;
+    logic  [5:0] xofs;
+    logic  [5:0] xofs_f;
+    logic        mirror;
+    logic [24:0] base;
+    logic        ls;
+    logic  [8:0] ly;
+    logic        rr_gnt;
+    logic        rr_rdy;
+    logic [63:0] rr_q;
+    logic        lb_q;
+} toaplan_scu_i_t;
+typedef struct packed {
+    logic [15:0] h_q;
+    logic        busy;
+    logic [11:0] ha_a;
+    logic  [1:0] ha_we;
+    logic [15:0] ha_d;
+    logic [11:0] ra_a;
+    logic        rr_req;
+    logic [24:0] rr_addr;
+    logic  [8:0] lb_a;
+    logic        lb_we;
+    logic [14:0] lb_d;
+    logic        late;
+} toaplan_scu_o_t;
+
+// Toaplan DSP (rtl/rodimus/toaplan_dsp + tms320c10, ours): TMS320C10 with the host interface. ce = machine cycle (CLKIN / 4);
+// hb_* = host memory access (hb_seg = top 3 address bits, decoded by the board); ram_* = 144 x 16 data RAM (board RAM)
+typedef struct packed {
+    logic        rst;
+    logic        ce;
+    logic        on_we;
+    logic        on;
+    logic  [2:0] exec_seg;
+    logic [15:0] hb_q;
+    logic        hb_ack;
+    logic [15:0] ram_q;
+} toaplan_dsp_i_t;
+typedef struct packed {
+    logic        host_halt;
+    logic        hb_req;
+    logic        hb_we;
+    logic  [2:0] hb_seg;
+    logic [12:0] hb_a;
+    logic [15:0] hb_d;
+    logic  [7:0] ram_a;
+    logic        ram_we;
+    logic [15:0] ram_d;
+} toaplan_dsp_o_t;
+
+// Konami 005289 (rtl/rodimus/k005289, ours): two-channel address generator for waveform PROMs. Pins from the Nemesis schematic
+// (8A). PROMs, volume switches and mix = board. ce = chip clock, 3.579545 MHz; ld1 / ld2 latch a, tg1 / tg2 load the period from
+// the latch (one clk each); one step lasts 0x1000 - a chip clocks
+typedef struct packed {
+    logic        rst;
+    logic        ce;
+    logic        ld1;
+    logic        ld2;
+    logic        tg1;
+    logic        tg2;
+    logic [11:0] a;
+} k005289_i_t;
+typedef struct packed {
+    logic  [4:0] q1;                    // PROM address A4-A0, channel 1
+    logic  [4:0] q2;                    // channel 2
+} k005289_o_t;
+
+// Konami 007232 two-voice PCM (rtl/rodimus/k007232, ours): raw 7-bit codes; volume latch (slev), ladders, mix and banks = board.
+// ce = chip clock, 3.579545 MHz. The chip has no read / write pin: acc = one clk per CPU access, rd = it is a read (5 / 11 start a
+// voice either way). a = register number (Salamander inverts A0 into the pin: do not invert again). rom_req is held with rom_ch /
+// rom_addr until rom_ack (one clk, rom_data with it). limit = sample ROM bytes, 18'h20000 = 128 KB; bank_chg = one clk when the
+// board changes that voice's bank; fdiv = the frequency divider bits, not acted on
+typedef struct packed {
+    logic        rst;
+    logic        ce;
+    logic        acc;
+    logic        rd;
+    logic  [3:0] a;
+    logic  [7:0] din;
+    logic [17:0] limit;
+    logic        rom_ack;
+    logic  [7:0] rom_data;
+    logic  [1:0] bank_chg;
+} k007232_i_t;
+typedef struct packed {
+    logic        rom_req;
+    logic        rom_ch;
+    logic [16:0] rom_addr;
+    logic  [6:0] asd;                   // voice 0 code, 0x40 when stopped
+    logic  [6:0] bsd;                   // voice 1
+    logic  [1:0] playing;
+    logic        slev;                  // one clk: register 12 written
+    logic  [7:0] slev_d;
+    logic  [3:0] fdiv;
+} k007232_o_t;
+
+// Konami 051649 SCC five-channel wavetable (rtl/rodimus/k051649, ours; K052539 stays an instance parameter). ce = chip clock,
+// 3.579545 MHz, at least 9 clk apart. wr / rd = one clk per CPU access, never both, the next one at least 11 clk later; a = A7-A0 of
+// the chip window; open_bus = value of an undriven CPU bus, taken on rd. dout changes at most 11 clk after rd. Mix level = board
+typedef struct packed {
+    logic        rst;
+    logic        ce;
+    logic        wr;
+    logic        rd;
+    logic  [7:0] a;
+    logic  [7:0] din;
+    logic  [7:0] open_bus;
+} k051649_i_t;
+typedef struct packed {
+    logic  [7:0] dout;
+    logic [10:0] snd;                   // signed, -600 to 595
+} k051649_o_t;
 
 endpackage
